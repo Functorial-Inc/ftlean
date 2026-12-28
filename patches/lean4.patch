@@ -1,0 +1,68 @@
+diff --git a/src/runtime/compact.cpp b/src/runtime/compact.cpp
+index 73c9a4e..afe33cb 100644
+--- a/src/runtime/compact.cpp
++++ b/src/runtime/compact.cpp
+@@ -23,8 +23,10 @@ Author: Leonardo de Moura
+ #endif
+ 
+ #ifdef __APPLE__
+-#include <mach-o/dyld.h>
+-#include <mach-o/getsect.h>
++struct mach_header;
++extern "C" uint32_t _dyld_image_count(void);
++extern "C" const struct mach_header * _dyld_get_image_header(uint32_t);
++extern "C" const char * _dyld_get_image_name(uint32_t);
+ #elif !defined(LEAN_WINDOWS)
+ #include <link.h>
+ #endif
+diff --git a/src/runtime/object.cpp b/src/runtime/object.cpp
+index 9ed9039..e378f7f 100644
+--- a/src/runtime/object.cpp
++++ b/src/runtime/object.cpp
+@@ -24,7 +24,7 @@ Author: Leonardo de Moura
+ #include "runtime/hash.h"
+ 
+ #if defined(__GLIBC__) || defined(__APPLE__)
+-    #define LEAN_SUPPORTS_BACKTRACE 1
++    #define LEAN_SUPPORTS_BACKTRACE 0
+ #else
+     #define LEAN_SUPPORTS_BACKTRACE 0
+ #endif
+@@ -2680,7 +2680,7 @@ extern "C" LEAN_EXPORT obj_res lean_byte_array_push(obj_arg a, uint8 b) {
+     return r;
+ }
+ 
+-extern "C" LEAN_EXPORT obj_res lean_byte_array_copy_slice(b_obj_arg src, obj_arg o_src_off, obj_arg dest, obj_arg o_dest_off, obj_arg o_len, bool exact) {
++extern "C" LEAN_EXPORT obj_res lean_byte_array_copy_slice(b_obj_arg src, obj_arg o_src_off, obj_arg dest, obj_arg o_dest_off, obj_arg o_len, uint8_t exact) {
+     size_t ssz = lean_sarray_size(src);
+     size_t dsz = lean_sarray_size(dest);
+     size_t src_off = lean_nat_to_size_t(o_src_off);
+diff --git a/src/runtime/stack_overflow.cpp b/src/runtime/stack_overflow.cpp
+index 73cb51c..09814a8 100644
+--- a/src/runtime/stack_overflow.cpp
++++ b/src/runtime/stack_overflow.cpp
+@@ -50,23 +50,7 @@ stack_guard::~stack_guard() {}
+ 
+ 
+ // https://github.com/rust-lang/rust/blob/7c8dbd969dd0ef2af6d8bab9e03ba7ce6cac41a2/src/libstd/sys/unix/thread.rs#L293
+-bool is_within_stack_guard(void * addr) {
+-    char * stackaddr;
+-#ifdef __APPLE__
+-    stackaddr = static_cast<char *>(pthread_get_stackaddr_np(pthread_self())) - pthread_get_stacksize_np(pthread_self());
+-#else
+-    pthread_attr_t attr;
+-    if (pthread_attr_init(&attr) != 0) return false;
+-    pthread_getattr_np(pthread_self(), &attr);
+-    size_t stacksize;
+-    pthread_attr_getstack(&attr, reinterpret_cast<void **>(&stackaddr), &stacksize);
+-    pthread_attr_destroy(&attr);
+-#endif
+-    // close enough; the actual guard might be bigger, but it's unlikely a Lean function will have stack frames that big
+-    size_t guardsize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+-    // the stack guard is *below* the stack
+-    return stackaddr - guardsize <= addr && addr < stackaddr;
+-}
++bool is_within_stack_guard(void *) { return false; }
+ 
+ extern "C" LEAN_EXPORT void segv_handler(int signum, siginfo_t * info, void *) {
+     if (is_within_stack_guard(info->si_addr)) {

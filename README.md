@@ -7,11 +7,11 @@ Lean compiles in two steps: `lean -c` turns Lean into C, then a C compiler turns
 ## Usage
 
 ```sh
-./bench.py setup   # once, ~1 min: fetch pinned sources, patch them, generate C
-./bench.py run     # ~2 min: measure, write results/latest.md and results/latest.json
+./bench.sh setup   # once, ~1 min: fetch pinned sources, patch them, generate C
+./bench.sh run     # ~2 min: measure, write results/latest.md and results/latest.json
 ```
 
-Needs macOS on Apple silicon, Xcode's clang, `ftlc`, Python 3, git and Lean 4.35.0 through elan. Run it on an idle machine.
+Needs macOS on Apple silicon, Xcode's clang, `ftlc`, git and Lean 4.35.0 through elan. Run it on an idle machine.
 
 ## Why three configurations
 
@@ -47,7 +47,7 @@ All three use `-O3 -DNDEBUG`.
 
 ## Patches
 
-ftlc 0.4.25 for macOS cannot build Lean's sources unchanged. `setup` applies these changes, and both source builds use them:
+ftlc 0.4.25 for macOS cannot build Lean's sources unchanged. `setup` applies these changes (see `patches/`), and both source builds use them:
 
 - `static const` Lean objects in the generated C lose their `const`. ftlc crashes (signal 11) on 13 of the 653 `Init` files otherwise.
 - mimalloc gets its thread id from `pthread_self()` instead of inline assembly, which ftlc does not support on this target. This adds a call to each `free`.
