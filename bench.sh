@@ -1,11 +1,11 @@
 #!/bin/bash
-# Compare Apple clang and ftlc as the C backend for Lean 4.
+# Compare Lean 4 with slean, and Apple clang with ftlc as the C backend for Lean 4.
 #
-#   ./bench.sh setup     fetch pinned sources, patch them, generate C (once, ~1 min)
+#   ./bench.sh setup     install slean, fetch pinned sources, patch them, generate C (once, ~1 min)
 #   ./bench.sh run [--compile-reps N] [--run-reps N]
-#                        measure compile and run times (~2 min)
+#                        measure compile and run times (~3 min)
 #
-# See README.md for what is measured and why there are three configurations.
+# See README.md for what is measured and what each configuration is.
 set -euo pipefail
 export LC_ALL=C LEAN_CC=/usr/bin/clang
 
@@ -21,7 +21,8 @@ JOBS=$(sysctl -n hw.ncpu)
 LEAN_TAG=v4.35.0 MIMALLOC_TAG=v3.4.5 LIBUV_TAG=v1.48.0
 PROGRAMS=(Fib BinaryTrees Sieve MatMul)
 ARGS=(40 20 40000000 500)
-CONFIGS=(clang-stock clang-source ftlc-source)
+CONFIGS=(lean slean clang-stock clang-source ftlc-source)
+SLEAN_TOOLCHAIN=vjeux/slean:v4.35.0-slean.1.26.0   # must be a build of the same Lean version
 
 exec 3>&2                     # the real stderr, still reachable inside `timed`
 die() { echo "$*" >&3; exit 1; }
@@ -41,6 +42,7 @@ fresh() { rm -rf "$1"; mkdir -p "$1"; }
 cd "$ROOT"
 PREFIX=$(lean --print-prefix)
 LEAN=$PREFIX/bin/lean
+SLEAN_PREFIX=${ELAN_HOME:-$HOME/.elan}/toolchains/$(sed 's|/|--|; s|:|---|' <<<"$SLEAN_TOOLCHAIN")
 
 # ---------------------------------------------------------------- setup
 
@@ -56,6 +58,7 @@ clone() { # name url tag dirs...
 
 setup() {
     local head lib=$PREFIX/src/lean pids=() pid f
+    [[ -x $SLEAN_PREFIX/bin/lake ]] || elan toolchain install "$SLEAN_TOOLCHAIN"
     fresh "$SRC"
     echo "fetching pinned sources..."
     clone lean4 https://github.com/leanprover/lean4 $LEAN_TAG src/runtime src/util src/include & pids+=($!)
@@ -134,6 +137,23 @@ clang_stock() {
     sh_ "$PREFIX/bin/leanc" -O3 -DNDEBUG "-L$PREFIX/lib" -o "$BUILD/bin/$1-clang-stock" "$GEN/$1.c"
 }
 
+# Lean source to executable with `lake build`, from nothing, as a user would do it.
+# Each toolchain uses its default C compiler: the bundled clang for Lean, the host's for slean
+# (which only links with it). Stock Lake cannot link with Apple clang.
+lean_lake() { rm -rf "$BUILD/lake-lean/.lake"; (cd "$BUILD/lake-lean" && sh_ env -u LEAN_CC "$PREFIX/bin/lake" build "$1"); }
+slean_lake() { rm -rf "$BUILD/lake-slean/.lake"; (cd "$BUILD/lake-slean" && sh_ "$SLEAN_PREFIX/bin/lake" build "$1"); }
+
+make_lake_projects() {
+    local c p
+    for c in lean slean; do
+        fresh "$BUILD/lake-$c"
+        cp "$ROOT"/programs/*.lean "$BUILD/lake-$c"
+        { echo 'name = "bench"'
+          for p in "${PROGRAMS[@]}"; do printf '[[lean_exe]]\nname = "%s"\n' "$p"; done
+        } >"$BUILD/lake-$c/lakefile.toml"
+    done
+}
+
 clang_main() { sh_ "$CLANG" "${C_FLAGS[@]}" "${SECTIONS[@]}" -c "$GEN/$1.patched.c" -o "$BUILD/obj-clang/main.o"; }
 
 clang_link() { sh_ "$CLANGXX" -Wl,-dead_strip -o "$BUILD/bin/$1-clang-source" "$BUILD"/obj-clang/*.o; }
@@ -177,12 +197,14 @@ run_bench() {
         esac
         shift 2
     done
-    [[ -f $SRC/READY ]] || die "run ./bench.sh setup first"
+    [[ -f $SRC/READY && -x $SLEAN_PREFIX/bin/lake ]] || die "run ./bench.sh setup first"
+    [[ $("$SLEAN_PREFIX/bin/lean" --githash) == "$("$LEAN" --githash)" ]] || die "slean and Lean are not the same Lean version"
     mkdir -p "$BUILD/bin" "$RESULTS"
     fresh "$GEN"
     : >"$SAMPLES"
     list_sources
     write_command_lists
+    make_lake_projects
     load=$(sysctl -n vm.loadavg | awk '{ print $2 }')
 
     echo "compiling..."
@@ -191,6 +213,14 @@ run_bench() {
         unconst "$GEN/$p.c" >"$GEN/$p.patched.c"
         clang_stock "$p"      # warm the file cache
         for ((i = 0; i <= compile_reps; i++)); do timed compile clang-stock "$p" clang_stock "$p"; done
+    done
+    for p in "${PROGRAMS[@]}"; do
+        lean_lake "$p"; slean_lake "$p"     # warm the file cache
+        for ((i = 0; i < run_reps; i++)); do
+            timed compile lean "$p" lean_lake "$p"
+            timed compile slean "$p" slean_lake "$p"
+        done
+        for c in lean slean; do cp "$BUILD/lake-$c/.lake/build/bin/$p" "$BUILD/bin/$p-$c"; done
     done
     first=${PROGRAMS[0]}
     ftlc_source "$first"      # warm the file cache
@@ -211,8 +241,8 @@ run_bench() {
                 die "$p: output of $c differs from ${CONFIGS[0]}; see $BUILD/out-*"
         done
         for ((i = 0; i < run_reps; i++)); do
-            for j in 0 1 2; do
-                c=${CONFIGS[(i + j) % 3]}
+            for j in "${!CONFIGS[@]}"; do
+                c=${CONFIGS[(i + j) % ${#CONFIGS[@]}]}
                 timed run "$c" "$p" sh_ "$BUILD/bin/$p-$c" "$n"
             done
         done
@@ -224,7 +254,8 @@ run_bench() {
         done
     done >>"$SAMPLES"
 
-    local machine macos lean_v clang_v ftlc_v
+    local machine macos lean_v clang_v ftlc_v slean_v
+    slean_v="$("$SLEAN_PREFIX/bin/lean" --slean-version | sed -n 1p)"
     machine=$(sysctl -n machdep.cpu.brand_string) macos=$(sw_vers -productVersion)
     lean_v=$("$LEAN" --version)
     clang_v=$("$CLANG" --version | sed -n 1p) ftlc_v=$("$FTLC" --version 2>/dev/null | sed -n 1p)
@@ -236,14 +267,14 @@ run_bench() {
 
 write_json() {
     jq -Rn --arg machine "$machine" --argjson cores "$JOBS" --arg macos "$macos" --argjson load "$load" \
-        --arg lean "$lean_v" --arg clang "$clang_v" --arg ftlc "$ftlc_v" \
+        --arg lean "$lean_v" --arg slean "$slean_v" --arg clang "$clang_v" --arg ftlc "$ftlc_v" \
         --arg progs "${PROGRAMS[*]}" --arg args "${ARGS[*]}" --arg configs "${CONFIGS[*]}" '
         [inputs | split("\t") | {k: .[0], c: .[1], p: .[2], w: (.[3] | tonumber), u: (.[4] | tonumber)}] as $s
         | ($progs | split(" ")) as $p | ($args | split(" ")) as $a | ($configs | split(" ")) as $c
         | def table($kind; $cs; f): reduce $cs[] as $x ({}; .[$x] = (reduce $p[] as $y ({};
               .[$y] = ([$s[] | select(.k == $kind and .c == $x and .p == $y)] | f))));
         {machine: $machine, cores: $cores, macos: $macos, load_before: $load,
-         lean: $lean, clang: $clang, ftlc: $ftlc,
+         lean: $lean, slean: $slean, clang: $clang, ftlc: $ftlc,
          args: ([range($p | length) | {key: $p[.], value: $a[.]}] | from_entries),
          compile: table("compile"; ["lean-to-c"] + $c; map([.w, .u])),
          run: table("run"; $c; map([.w, .u])),
@@ -264,19 +295,35 @@ compile_row() { # label config
         "$(awk -F'\t' -v c="$2" '$1 == "compile" && $2 == c' "$SAMPLES" | wc -l | tr -d ' ') |"
 }
 
-config_header() { echo "| program | clang-stock | clang-source | ftlc-source |"; echo "|---|---|---|---|"; }
+config_header() {
+    printf '| program |'; printf ' %s |' "${CONFIGS[@]}"; echo
+    printf '|---|'; printf -- '---|%.0s' "${CONFIGS[@]}"; echo
+}
 
 report() {
     local k p c
     echo "$lean_v"
+    echo "$slean_v"
     echo "$clang_v"
     echo "$ftlc_v"
     echo "$machine, $JOBS cores, macOS $macos, load before run $load"
     printf '\nSeconds: median (min-max). All outputs matched across configurations.\n'
+    printf '\n## Lean and slean side by side (wall)\n\n'
+    echo "Compile is a clean \`lake build\` of one program, from .lean source to executable."
+    echo
+    echo "| program | 1. Lean compile | 2. slean compile | 3. Lean run | 4. slean run |"
+    echo "|---|---|---|---|---|"
+    for k in "${!PROGRAMS[@]}"; do
+        p=${PROGRAMS[k]}
+        echo "| $p ${ARGS[k]} | $(cell compile lean "$p" 4) | $(cell compile slean "$p" 4) |" \
+            "$(cell run lean "$p" 4) | $(cell run slean "$p" 4) |"
+    done
     printf '\n## Compile, per program\n\n'
     echo "| step | wall | CPU, all cores | samples |"
     echo "|---|---|---|---|"
-    compile_row "Lean to C (same for all)" lean-to-c
+    compile_row "Lean to C (same for clang and ftlc)" lean-to-c
+    compile_row "lean: source to executable, lake build" lean
+    compile_row "slean: source to executable, lake build" slean
     compile_row "clang-stock: C to executable" clang-stock
     compile_row "clang-source: clean build" clang-source
     compile_row "ftlc-source: clean build" ftlc-source
